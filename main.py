@@ -1,0 +1,294 @@
+import ctypes
+import sys
+import os
+import json
+import time
+import traceback
+import urllib.request
+
+LOG_PATH = os.path.join(os.path.dirname(sys.executable), "esp_log.txt")
+
+def log(msg):
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(str(msg) + "\n")
+    except Exception:
+        pass
+    print(msg, flush=True)
+
+log("=== START ===")
+
+try:
+    import pymem
+    import pymem.process
+    log("pymem imported OK")
+except Exception as e:
+    log("pymem import FAILED: " + str(e))
+    log(traceback.format_exc())
+    input("Press Enter to exit...")
+    sys.exit(1)
+
+try:
+    import pygame
+    log("pygame imported OK")
+except Exception as e:
+    log("pygame import FAILED: " + str(e))
+    log(traceback.format_exc())
+    input("Press Enter to exit...")
+    sys.exit(1)
+
+PROCESS_NAME = "cs2.exe"
+OFFSETS_URL = "https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/offsets.json"
+SCHEMAS_URL = "https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/client_dll.json"
+
+# Fallback offsets for build 27425232
+FALLBACK_OFFSETS = {
+    "dwEntityList": 0x2714590,
+    "dwLocalPlayerPawn": 0x255EAB8,
+    "dwViewMatrix": 0x25643D0,
+}
+
+# Entity field offsets (from dumper schemas)
+ENT = {
+    "m_iHealth": 0x34C,
+    "m_iTeamNum": 0x3E3,
+    "m_lifeState": 0x354,
+    "m_pGameSceneNode": 0x330,
+    "m_vecAbsOrigin": 0xD0,
+    "m_iIDEntIndex": 0x14F0,
+}
+
+SCENE = {
+    "m_modelState": 0x1C0,
+    "m_boneArrayOffset": 0x80,
+    "boneStride": 32,
+    "maxBones": 32,
+}
+
+BONE_PAIRS = [
+    (0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7),
+    (4, 8), (8, 9), (9, 10), (10, 11),
+    (4, 12), (12, 13), (13, 14), (14, 15),
+    (0, 17), (17, 18), (18, 19),
+    (0, 20), (20, 21), (21, 22),
+]
+
+SCREEN_WIDTH = 1920
+SCREEN_HEIGHT = 1080
+COLOR_ENEMY = (0, 255, 0)
+COLOR_TEAM = (255, 0, 0)
+LINE_WIDTH = 2
+
+
+def fetch_json(url):
+    try:
+        with urllib.request.urlopen(url, timeout=15) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        log("fetch failed " + url + ": " + str(e))
+        return None
+
+
+def resolve_offsets():
+    offsets = dict(FALLBACK_OFFSETS)
+    data = fetch_json(OFFSETS_URL)
+    if data and "client.dll" in data:
+        c = data["client.dll"]
+        for k in ("dwEntityList", "dwLocalPlayerPawn", "dwViewMatrix"):
+            if k in c:
+                offsets[k] = c[k]
+        log("offsets updated from dumper: " + str(offsets))
+    else:
+        log("using fallback offsets: " + str(offsets))
+
+    schemas = fetch_json(SCHEMAS_URL)
+    if schemas:
+        try:
+            ent = schemas["client.dll"]["classes"]["C_BaseEntity"]["fields"]
+            for k in ("m_iHealth", "m_iTeamNum", "m_lifeState", "m_pGameSceneNode", "m_vecAbsOrigin"):
+                if k in ent:
+                    ENT[k] = ent[k]
+            log("entity fields updated: " + str(ENT))
+        except Exception as e:
+            log("schema parse failed: " + str(e))
+    return offsets
+
+
+class ViewMatrix:
+    def __init__(self, data):
+        self.m = data
+
+    def world_to_screen(self, x, y, z):
+        m = self.m
+        w = m[12] * x + m[13] * y + m[14] * z + m[15]
+        if w < 0.01:
+            return None
+        sx = (m[0] * x + m[1] * y + m[2] * z + m[3]) / w
+        sy = (m[4] * x + m[5] * y + m[6] * z + m[7]) / w
+        px = (sx + 1.0) * 0.5 * SCREEN_WIDTH
+        py = (1.0 - sy) * 0.5 * SCREEN_HEIGHT
+        return px, py
+
+
+def read_matrix(pm, base, offsets):
+    try:
+        raw = pm.read_bytes(base + offsets["dwViewMatrix"], 64)
+        vals = []
+        for i in range(0, 64, 4):
+            vals.append(ctypes.c_float.from_buffer_copy(raw[i:i + 4]).value)
+        return ViewMatrix(vals)
+    except Exception as e:
+        log("read_matrix error: " + str(e))
+        return None
+
+
+def read_bones(pm, pawn):
+    try:
+        scene = pm.read_longlong(pawn + ENT["m_pGameSceneNode"])
+        if not scene:
+            return None
+        model_state = scene + SCENE["m_modelState"]
+        bone_arr = pm.read_longlong(model_state + SCENE["m_boneArrayOffset"])
+        if not bone_arr:
+            return None
+        bones = []
+        stride = SCENE["boneStride"]
+        for i in range(SCENE["maxBones"]):
+            raw = pm.read_bytes(bone_arr + i * stride, 12)
+            bx = ctypes.c_float.from_buffer_copy(raw[0:4]).value
+            by = ctypes.c_float.from_buffer_copy(raw[4:8]).value
+            bz = ctypes.c_float.from_buffer_copy(raw[8:12]).value
+            bones.append((bx, by, bz))
+        return bones
+    except Exception:
+        return None
+
+
+def read_entities(pm, base, local_pawn, offsets):
+    result = []
+    try:
+        list_ptr = pm.read_longlong(base + offsets["dwEntityList"])
+    except Exception as e:
+        log("entitylist error: " + str(e))
+        return result
+    if not list_ptr:
+        return result
+    for i in range(1, 65):
+        try:
+            chunk = pm.read_longlong(list_ptr + 8 * (i >> 9) + 0x10)
+            if not chunk:
+                continue
+            pawn = pm.read_longlong(chunk + 0x78 * (i & 0x1FF))
+            if not pawn or pawn == local_pawn:
+                continue
+            health = pm.read_int(pawn + ENT["m_iHealth"])
+            team = pm.read_int(pawn + ENT["m_iTeamNum"])
+            life = pm.read_uchar(pawn + ENT["m_lifeState"])
+            if health <= 0 or health > 100 or life != 0:
+                continue
+            bones = read_bones(pm, pawn)
+            if not bones:
+                continue
+            try:
+                id_idx = pm.read_int(pawn + ENT["m_iIDEntIndex"])
+            except Exception:
+                id_idx = -1
+            result.append({"bones": bones, "health": health, "team": team, "id_idx": id_idx})
+        except Exception:
+            continue
+    return result
+
+
+def build_skeleton_lines(bones, vm, color):
+    screen_pts = []
+    for bx, by, bz in bones:
+        pt = vm.world_to_screen(bx, by, bz)
+        screen_pts.append(pt)
+    lines = []
+    for a, b in BONE_PAIRS:
+        if a >= len(screen_pts) or b >= len(screen_pts):
+            continue
+        pa = screen_pts[a]
+        pb = screen_pts[b]
+        if not pa or not pb:
+            continue
+        lines.append((pa[0], pa[1], pb[0], pb[1], color))
+    return lines
+
+
+def main():
+    offsets = resolve_offsets()
+    log("Attaching to " + PROCESS_NAME + " ...")
+    try:
+        pm = pymem.Pymem(PROCESS_NAME)
+        log("Attached OK, pid=" + str(pm.process_id))
+    except Exception as e:
+        log("Attach FAILED: " + str(e))
+        log("Is CS2 running? Are you running as admin?")
+        input("Press Enter to exit...")
+        return
+
+    try:
+        module = pymem.process.module_from_name(pm.process_handle, PROCESS_NAME)
+        base = module.lpBaseOfDll
+        log("Base address: 0x" + format(base, "X"))
+    except Exception as e:
+        log("Module lookup FAILED: " + str(e))
+        input("Press Enter to exit...")
+        return
+
+    pygame.init()
+    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.NOFRAME | pygame.FULLSCREEN)
+    screen.fill((0, 0, 0))
+    pygame.display.flip()
+    hwnd = pygame.display.get_wm_info()["window"]
+    # Make click-through and transparent
+    import win32gui
+    import win32con
+    win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE,
+                           win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) | win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT)
+    win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, win32con.SWP_SHOWWINDOW)
+    log("Overlay ready. Entering loop.")
+
+    tick_count = [0]
+
+    def tick():
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit(0)
+        screen.fill((0, 0, 0))
+        lines = []
+        try:
+            local_pawn = pm.read_longlong(base + offsets["dwLocalPlayerPawn"])
+            if tick_count[0] % 120 == 0:
+                log("local_pawn=0x" + format(local_pawn, "X"))
+            if local_pawn:
+                local_team = pm.read_int(local_pawn + ENT["m_iTeamNum"])
+                vm = read_matrix(pm, base, offsets)
+                if vm:
+                    ents = read_entities(pm, base, local_pawn, offsets)
+                    if tick_count[0] % 120 == 0:
+                        log("entities found: " + str(len(ents)))
+                    for ent in ents:
+                        color = COLOR_ENEMY if ent["team"] != local_team else COLOR_TEAM
+                        lines.extend(build_skeleton_lines(ent["bones"], vm, color))
+        except Exception as e:
+            log("tick error: " + str(e))
+        for x1, y1, x2, y2, color in lines:
+            pygame.draw.line(screen, color, (int(x1), int(y1)), (int(x2), int(y2)), LINE_WIDTH)
+        pygame.display.flip()
+        tick_count[0] += 1
+        pygame.time.delay(16)
+
+    while True:
+        tick()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        log("FATAL: " + str(e))
+        log(traceback.format_exc())
+        input("Press Enter to exit...")
