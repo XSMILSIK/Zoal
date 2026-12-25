@@ -2,7 +2,6 @@ import ctypes
 import sys
 import os
 import json
-import time
 import traceback
 import urllib.request
 
@@ -38,17 +37,16 @@ except Exception as e:
     sys.exit(1)
 
 PROCESS_NAME = "cs2.exe"
+MODULE_NAME = "client.dll"
 OFFSETS_URL = "https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/offsets.json"
 SCHEMAS_URL = "https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/client_dll.json"
 
-# Fallback offsets for build 27425232
 FALLBACK_OFFSETS = {
-    "dwEntityList": 0x2714590,
+    "dwEntityList": 0x27145B0,
     "dwLocalPlayerPawn": 0x255EAB8,
     "dwViewMatrix": 0x25643D0,
 }
 
-# Entity field offsets (from dumper schemas)
 ENT = {
     "m_iHealth": 0x34C,
     "m_iTeamNum": 0x3E3,
@@ -111,6 +109,13 @@ def resolve_offsets():
             log("entity fields updated: " + str(ENT))
         except Exception as e:
             log("schema parse failed: " + str(e))
+        try:
+            node = schemas["client.dll"]["classes"]["CGameSceneNode"]["fields"]
+            if "m_modelState" in node:
+                SCENE["m_modelState"] = node["m_modelState"]
+                log("m_modelState updated: " + str(SCENE["m_modelState"]))
+        except Exception as e:
+            log("scene schema parse failed: " + str(e))
     return offsets
 
 
@@ -189,11 +194,7 @@ def read_entities(pm, base, local_pawn, offsets):
             bones = read_bones(pm, pawn)
             if not bones:
                 continue
-            try:
-                id_idx = pm.read_int(pawn + ENT["m_iIDEntIndex"])
-            except Exception:
-                id_idx = -1
-            result.append({"bones": bones, "health": health, "team": team, "id_idx": id_idx})
+            result.append({"bones": bones, "health": health, "team": team})
         except Exception:
             continue
     return result
@@ -229,9 +230,9 @@ def main():
         return
 
     try:
-        module = pymem.process.module_from_name(pm.process_handle, PROCESS_NAME)
+        module = pymem.process.module_from_name(pm.process_handle, MODULE_NAME)
         base = module.lpBaseOfDll
-        log("Base address: 0x" + format(base, "X"))
+        log("Module " + MODULE_NAME + " base: 0x" + format(base, "X"))
     except Exception as e:
         log("Module lookup FAILED: " + str(e))
         input("Press Enter to exit...")
@@ -242,7 +243,6 @@ def main():
     screen.fill((0, 0, 0))
     pygame.display.flip()
     hwnd = pygame.display.get_wm_info()["window"]
-    # Make click-through and transparent
     import win32gui
     import win32con
     win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE,
@@ -252,7 +252,7 @@ def main():
 
     tick_count = [0]
 
-    def tick():
+    while True:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 pygame.quit()
@@ -280,9 +280,6 @@ def main():
         pygame.display.flip()
         tick_count[0] += 1
         pygame.time.delay(16)
-
-    while True:
-        tick()
 
 
 if __name__ == "__main__":
