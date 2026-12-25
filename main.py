@@ -42,14 +42,16 @@ OFFSETS_URL = "https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/offs
 SCHEMAS_URL = "https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/client_dll.json"
 
 FALLBACK_OFFSETS = {
-    "dwEntityList": 0x27145B0,
+    "dwEntityList": 0x2714590,
     "dwLocalPlayerPawn": 0x255EAB8,
     "dwViewMatrix": 0x25643D0,
 }
 
+ENTITY_LIST_ALTERNATES = [0x2714590, 0x27145B0]
+
 ENT = {
     "m_iHealth": 0x34C,
-    "m_iTeamNum": 0x3E3,
+    "m_iTeamNum": 0x3E7,
     "m_lifeState": 0x354,
     "m_pGameSceneNode": 0x330,
     "m_vecAbsOrigin": 0xD0,
@@ -57,7 +59,7 @@ ENT = {
 }
 
 SCENE = {
-    "m_modelState": 0x1C0,
+    "m_modelState": 0x140,
     "m_boneArrayOffset": 0x80,
     "boneStride": 32,
     "maxBones": 32,
@@ -109,13 +111,6 @@ def resolve_offsets():
             log("entity fields updated: " + str(ENT))
         except Exception as e:
             log("schema parse failed: " + str(e))
-        try:
-            node = schemas["client.dll"]["classes"]["CGameSceneNode"]["fields"]
-            if "m_modelState" in node:
-                SCENE["m_modelState"] = node["m_modelState"]
-                log("m_modelState updated: " + str(SCENE["m_modelState"]))
-        except Exception as e:
-            log("scene schema parse failed: " + str(e))
     return offsets
 
 
@@ -147,6 +142,26 @@ def read_matrix(pm, base, offsets):
         return None
 
 
+def read_origin(pm, pawn, scene):
+    try:
+        raw = pm.read_bytes(pawn + ENT["m_vecAbsOrigin"], 12)
+        ox = ctypes.c_float.from_buffer_copy(raw[0:4]).value
+        oy = ctypes.c_float.from_buffer_copy(raw[4:8]).value
+        oz = ctypes.c_float.from_buffer_copy(raw[8:12]).value
+        if abs(ox) < 100000 and abs(oy) < 100000 and abs(oz) < 100000 and (ox != 0 or oy != 0 or oz != 0):
+            return ox, oy, oz
+    except Exception:
+        pass
+    try:
+        raw = pm.read_bytes(scene + 0xDC, 12)
+        ox = ctypes.c_float.from_buffer_copy(raw[0:4]).value
+        oy = ctypes.c_float.from_buffer_copy(raw[4:8]).value
+        oz = ctypes.c_float.from_buffer_copy(raw[8:12]).value
+        return ox, oy, oz
+    except Exception:
+        return None
+
+
 def read_bones(pm, pawn):
     try:
         scene = pm.read_longlong(pawn + ENT["m_pGameSceneNode"])
@@ -169,15 +184,15 @@ def read_bones(pm, pawn):
         return None
 
 
-def read_entities(pm, base, local_pawn, offsets):
+def read_entities(pm, base, local_pawn, offsets, list_offset):
     result = []
     try:
-        list_ptr = pm.read_longlong(base + offsets["dwEntityList"])
+        list_ptr = pm.read_longlong(base + list_offset)
     except Exception as e:
         log("entitylist error: " + str(e))
-        return result
+        return result, False
     if not list_ptr:
-        return result
+        return result, False
     for i in range(1, 65):
         try:
             chunk = pm.read_longlong(list_ptr + 8 * (i >> 9) + 0x10)
@@ -191,13 +206,17 @@ def read_entities(pm, base, local_pawn, offsets):
             life = pm.read_uchar(pawn + ENT["m_lifeState"])
             if health <= 0 or health > 100 or life != 0:
                 continue
+            scene = 0
+            try:
+                scene = pm.read_longlong(pawn + ENT["m_pGameSceneNode"])
+            except Exception:
+                pass
+            origin = read_origin(pm, pawn, scene) if scene else None
             bones = read_bones(pm, pawn)
-            if not bones:
-                continue
-            result.append({"bones": bones, "health": health, "team": team})
+            result.append({"bones": bones, "origin": origin, "health": health, "team": team})
         except Exception:
             continue
-    return result
+    return result, True
 
 
 def build_skeleton_lines(bones, vm, color):
@@ -215,6 +234,28 @@ def build_skeleton_lines(bones, vm, color):
             continue
         lines.append((pa[0], pa[1], pb[0], pb[1], color))
     return lines
+
+
+def build_box_lines(origin, vm, color):
+    ox, oy, oz = origin
+    head = vm.world_to_screen(ox, oy, oz + 72)
+    feet = vm.world_to_screen(ox, oy, oz)
+    if not head or not feet:
+        return []
+    x1, y1 = head
+    x2, y2 = feet
+    w = abs(x2 - x1) + 40
+    h = abs(y2 - y1)
+    left = x1 - w / 2
+    right = x1 + w / 2
+    top = y1
+    bottom = y1 + h
+    return [
+        (left, top, right, top, color),
+        (right, top, right, bottom, color),
+        (right, bottom, left, bottom, color),
+        (left, bottom, left, top, color),
+    ]
 
 
 def main():
@@ -252,6 +293,8 @@ def main():
     log("Overlay ready. Entering loop.")
 
     tick_count = [0]
+    active_list_offset = [offsets["dwEntityList"]]
+    tried_alternates = [False]
 
     while True:
         for event in pygame.event.get():
@@ -268,12 +311,28 @@ def main():
                 local_team = pm.read_int(local_pawn + ENT["m_iTeamNum"])
                 vm = read_matrix(pm, base, offsets)
                 if vm:
-                    ents = read_entities(pm, base, local_pawn, offsets)
+                    ents, ok = read_entities(pm, base, local_pawn, offsets, active_list_offset[0])
+                    if len(ents) == 0 and not tried_alternates[0]:
+                        tried_alternates[0] = True
+                        for cand in ENTITY_LIST_ALTERNATES:
+                            if cand == active_list_offset[0]:
+                                continue
+                            ents2, ok2 = read_entities(pm, base, local_pawn, offsets, cand)
+                            if len(ents2) > 0:
+                                active_list_offset[0] = cand
+                                offsets["dwEntityList"] = cand
+                                ents = ents2
+                                log("switched dwEntityList to 0x" + format(cand, "X"))
+                                break
                     if tick_count[0] % 120 == 0:
-                        log("entities found: " + str(len(ents)))
+                        bones_count = sum(1 for e in ents if e.get("bones"))
+                        log("entities found: " + str(len(ents)) + " bones: " + str(bones_count))
                     for ent in ents:
                         color = COLOR_ENEMY if ent["team"] != local_team else COLOR_TEAM
-                        lines.extend(build_skeleton_lines(ent["bones"], vm, color))
+                        if ent.get("bones"):
+                            lines.extend(build_skeleton_lines(ent["bones"], vm, color))
+                        elif ent.get("origin"):
+                            lines.extend(build_box_lines(ent["origin"], vm, color))
         except Exception as e:
             log("tick error: " + str(e))
         for x1, y1, x2, y2, color in lines:
