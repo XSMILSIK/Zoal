@@ -1,0 +1,24 @@
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install deps
+        run: pip install pymem pygame pywin32 requests pyinstaller
+      - name: Build exe
+        run: pyinstaller --onefile --console --name cs2esp --hidden-import pymem --hidden-import pymem.process --hidden-import pygame --hidden-import win32gui --hidden-import win32con main.py
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs2esp-debug
+          path: dist/cs2esp.exe
