@@ -5,6 +5,15 @@ import json
 import traceback
 import urllib.request
 
+# Проверяем наличие необходимых библиотек для работы с окнами Windows
+try:
+    import win32gui
+    import win32con
+except ImportError:
+    print("ERROR: pywin32 is required. Install it via: pip install pywin32")
+    input("Press Enter to exit...")
+    sys.exit(1)
+
 LOG_PATH = os.path.join(os.path.dirname(sys.executable), "esp_log.txt")
 
 def log(msg):
@@ -41,20 +50,23 @@ MODULE_NAME = "client.dll"
 OFFSETS_URL = "https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/offsets.json"
 SCHEMAS_URL = "https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/client_dll.json"
 
-# dwEntityList зафиксирован под build 27459479
 FALLBACK_OFFSETS = {
     "dwEntityList": 0x2714590,
     "dwLocalPlayerPawn": 0x255EAB8,
     "dwViewMatrix": 0x25643D0,
 }
 
+ENTITY_STRIDE = 0x70  # Актуальный stride для CS2 (обновлен с 0x78)
+CHUNK_STRIDE = 0x78
+
 ENT = {
     "m_iHealth": 0x34C,
     "m_iTeamNum": 0x3E7,
     "m_lifeState": 0x354,
     "m_pGameSceneNode": 0x330,
-    "m_vecAbsOrigin": 0xD0,
-    "m_iIDEntIndex": 0x14F0,
+    "m_vecAbsOrigin": 0xD0,        # Фоллбэк, если не найден в схеме
+    "m_vecAbsOrigin_scene": 0xC8,  # Актуальное смещение в CGameSceneNode
+    "m_iIDEntIndex": 0x370C,
 }
 
 SCENE = {
@@ -93,7 +105,6 @@ def resolve_offsets():
     data = fetch_json(OFFSETS_URL)
     if data and "client.dll" in data:
         c = data["client.dll"]
-        # dwEntityList НЕ обновляем из дампера — используем фиксированное значение
         for k in ("dwLocalPlayerPawn", "dwViewMatrix"):
             if k in c:
                 offsets[k] = c[k]
@@ -104,10 +115,18 @@ def resolve_offsets():
     schemas = fetch_json(SCHEMAS_URL)
     if schemas:
         try:
+            # Обновляем поля из C_BaseEntity
             ent = schemas["client.dll"]["classes"]["C_BaseEntity"]["fields"]
-            for k in ("m_iHealth", "m_iTeamNum", "m_lifeState", "m_pGameSceneNode", "m_vecAbsOrigin"):
+            for k in ("m_iHealth", "m_iTeamNum", "m_lifeState", "m_pGameSceneNode"):
                 if k in ent:
                     ENT[k] = ent[k]
+            
+            # m_vecAbsOrigin находится в CGameSceneNode, а не в C_BaseEntity
+            if "CGameSceneNode" in schemas["client.dll"]["classes"]:
+                scene_fields = schemas["client.dll"]["classes"]["CGameSceneNode"]["fields"]
+                if "m_vecAbsOrigin" in scene_fields:
+                    ENT["m_vecAbsOrigin_scene"] = scene_fields["m_vecAbsOrigin"]
+                    
             log("entity fields updated: " + str(ENT))
         except Exception as e:
             log("schema parse failed: " + str(e))
@@ -143,8 +162,22 @@ def read_matrix(pm, base, offsets):
 
 
 def read_origin(pm, pawn, scene):
+    # Приоритетно читаем из CGameSceneNode, так как это наиболее надежный источник абсолютных координат
+    if scene:
+        try:
+            scene_origin_offset = ENT.get("m_vecAbsOrigin_scene", 0xC8)
+            raw = pm.read_bytes(scene + scene_origin_offset, 12)
+            ox = ctypes.c_float.from_buffer_copy(raw[0:4]).value
+            oy = ctypes.c_float.from_buffer_copy(raw[4:8]).value
+            oz = ctypes.c_float.from_buffer_copy(raw[8:12]).value
+            if abs(ox) < 100000 and abs(oy) < 100000 and abs(oz) < 100000 and (ox != 0 or oy != 0 or oz != 0):
+                return ox, oy, oz
+        except Exception:
+            pass
+            
+    # Фоллбэк на чтение из pawn (если схема не загрузилась, используется 0xD0)
     try:
-        raw = pm.read_bytes(pawn + ENT["m_vecAbsOrigin"], 12)
+        raw = pm.read_bytes(pawn + ENT.get("m_vecAbsOrigin", 0xD0), 12)
         ox = ctypes.c_float.from_buffer_copy(raw[0:4]).value
         oy = ctypes.c_float.from_buffer_copy(raw[4:8]).value
         oz = ctypes.c_float.from_buffer_copy(raw[8:12]).value
@@ -152,14 +185,8 @@ def read_origin(pm, pawn, scene):
             return ox, oy, oz
     except Exception:
         pass
-    try:
-        raw = pm.read_bytes(scene + 0xDC, 12)
-        ox = ctypes.c_float.from_buffer_copy(raw[0:4]).value
-        oy = ctypes.c_float.from_buffer_copy(raw[4:8]).value
-        oz = ctypes.c_float.from_buffer_copy(raw[8:12]).value
-        return ox, oy, oz
-    except Exception:
-        return None
+        
+    return None
 
 
 def read_bones(pm, pawn):
@@ -186,37 +213,51 @@ def read_bones(pm, pawn):
 
 def read_entities(pm, base, local_pawn, offsets):
     result = []
+    raw_count = 0
     try:
         list_ptr = pm.read_longlong(base + offsets["dwEntityList"])
     except Exception as e:
         log("entitylist error: " + str(e))
-        return result
+        return result, raw_count
     if not list_ptr:
-        return result
+        return result, raw_count
+        
     for i in range(1, 65):
         try:
-            chunk = pm.read_longlong(list_ptr + 8 * (i >> 9) + 0x10)
+            # Чтение указателя на чанк: смещение 0x10 + 0x8 * индекс_чанка
+            chunk = pm.read_longlong(list_ptr + 0x8 * (i >> 9) + 0x10)
             if not chunk:
                 continue
-            pawn = pm.read_longlong(chunk + 0x78 * (i & 0x1FF))
-            if not pawn or pawn == local_pawn:
+            
+            # Чтение указателя на сущность: stride 0x70 (актуально для обновлений CS2 2024-2025)
+            pawn = pm.read_longlong(chunk + ENTITY_STRIDE * (i & 0x1FF))
+            if not pawn:
                 continue
+                
+            raw_count += 1
+            if pawn == local_pawn:
+                continue
+                
             health = pm.read_int(pawn + ENT["m_iHealth"])
             team = pm.read_int(pawn + ENT["m_iTeamNum"])
             life = pm.read_uchar(pawn + ENT["m_lifeState"])
+            
             if health <= 0 or health > 100 or life != 0:
                 continue
+                
             scene = 0
             try:
                 scene = pm.read_longlong(pawn + ENT["m_pGameSceneNode"])
             except Exception:
                 pass
+                
             origin = read_origin(pm, pawn, scene) if scene else None
             bones = read_bones(pm, pawn)
             result.append({"bones": bones, "origin": origin, "health": health, "team": team})
         except Exception:
             continue
-    return result
+            
+    return result, raw_count
 
 
 def build_skeleton_lines(bones, vm, color):
@@ -280,39 +321,52 @@ def main():
         return
 
     pygame.init()
-    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.NOFRAME | pygame.FULLSCREEN)
+    # Используем только NOFRAME. FULLSCREEN конфликтует с WS_EX_LAYERED и прозрачностью
+    screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.NOFRAME)
     screen.fill((0, 0, 0))
     pygame.display.flip()
-    hwnd = pygame.display.get_wm_info()["window"]
-    import win32gui
-    import win32con
+    
+    # Надежное получение HWND окна
+    try:
+        hwnd = pygame.display.get_window_id()
+    except Exception:
+        try:
+            hwnd = pygame.display.get_wm_info()["window"]
+        except Exception:
+            log("Failed to get window HWND")
+            return
+
+    # Настройка прозрачности и поведения окна
     win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE,
                            win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) | win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT)
     win32gui.SetLayeredWindowAttributes(hwnd, 0, 0, win32con.LWA_COLORKEY)
     win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, win32con.SWP_SHOWWINDOW)
-    log("Overlay ready. Entering loop.")
+    log("Overlay ready. Entering loop. Press ESC to exit.")
 
     tick_count = [0]
 
     while True:
         for event in pygame.event.get():
-            if event.type == pygame.QUIT:
+            if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
                 pygame.quit()
                 sys.exit(0)
+                
         screen.fill((0, 0, 0))
         lines = []
         try:
             local_pawn = pm.read_longlong(base + offsets["dwLocalPlayerPawn"])
             if tick_count[0] % 120 == 0:
                 log("local_pawn=0x" + format(local_pawn, "X"))
+                
             if local_pawn:
                 local_team = pm.read_int(local_pawn + ENT["m_iTeamNum"])
                 vm = read_matrix(pm, base, offsets)
                 if vm:
-                    ents = read_entities(pm, base, local_pawn, offsets)
+                    ents, raw_count = read_entities(pm, base, local_pawn, offsets)
                     if tick_count[0] % 120 == 0:
                         bones_count = sum(1 for e in ents if e.get("bones"))
-                        log("entities found: " + str(len(ents)) + " bones: " + str(bones_count))
+                        log("raw: " + str(raw_count) + " entities: " + str(len(ents)) + " bones: " + str(bones_count))
+                        
                     for ent in ents:
                         color = COLOR_ENEMY if ent["team"] != local_team else COLOR_TEAM
                         if ent.get("bones"):
@@ -321,8 +375,10 @@ def main():
                             lines.extend(build_box_lines(ent["origin"], vm, color))
         except Exception as e:
             log("tick error: " + str(e))
+            
         for x1, y1, x2, y2, color in lines:
             pygame.draw.line(screen, color, (int(x1), int(y1)), (int(x2), int(y2)), LINE_WIDTH)
+            
         pygame.display.flip()
         tick_count[0] += 1
         pygame.time.delay(16)
