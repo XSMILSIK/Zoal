@@ -41,13 +41,12 @@ MODULE_NAME = "client.dll"
 OFFSETS_URL = "https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/offsets.json"
 SCHEMAS_URL = "https://raw.githubusercontent.com/a2x/cs2-dumper/main/output/client_dll.json"
 
+# dwEntityList зафиксирован под build 27459479
 FALLBACK_OFFSETS = {
     "dwEntityList": 0x2714590,
     "dwLocalPlayerPawn": 0x255EAB8,
     "dwViewMatrix": 0x25643D0,
 }
-
-ENTITY_LIST_ALTERNATES = [0x2714590, 0x27145B0]
 
 ENT = {
     "m_iHealth": 0x34C,
@@ -94,10 +93,11 @@ def resolve_offsets():
     data = fetch_json(OFFSETS_URL)
     if data and "client.dll" in data:
         c = data["client.dll"]
-        for k in ("dwEntityList", "dwLocalPlayerPawn", "dwViewMatrix"):
+        # dwEntityList НЕ обновляем из дампера — используем фиксированное значение
+        for k in ("dwLocalPlayerPawn", "dwViewMatrix"):
             if k in c:
                 offsets[k] = c[k]
-        log("offsets updated from dumper: " + str(offsets))
+        log("offsets after update: " + str(offsets))
     else:
         log("using fallback offsets: " + str(offsets))
 
@@ -184,15 +184,15 @@ def read_bones(pm, pawn):
         return None
 
 
-def read_entities(pm, base, local_pawn, offsets, list_offset):
+def read_entities(pm, base, local_pawn, offsets):
     result = []
     try:
-        list_ptr = pm.read_longlong(base + list_offset)
+        list_ptr = pm.read_longlong(base + offsets["dwEntityList"])
     except Exception as e:
         log("entitylist error: " + str(e))
-        return result, False
+        return result
     if not list_ptr:
-        return result, False
+        return result
     for i in range(1, 65):
         try:
             chunk = pm.read_longlong(list_ptr + 8 * (i >> 9) + 0x10)
@@ -216,7 +216,7 @@ def read_entities(pm, base, local_pawn, offsets, list_offset):
             result.append({"bones": bones, "origin": origin, "health": health, "team": team})
         except Exception:
             continue
-    return result, True
+    return result
 
 
 def build_skeleton_lines(bones, vm, color):
@@ -293,8 +293,6 @@ def main():
     log("Overlay ready. Entering loop.")
 
     tick_count = [0]
-    active_list_offset = [offsets["dwEntityList"]]
-    tried_alternates = [False]
 
     while True:
         for event in pygame.event.get():
@@ -311,19 +309,7 @@ def main():
                 local_team = pm.read_int(local_pawn + ENT["m_iTeamNum"])
                 vm = read_matrix(pm, base, offsets)
                 if vm:
-                    ents, ok = read_entities(pm, base, local_pawn, offsets, active_list_offset[0])
-                    if len(ents) == 0 and not tried_alternates[0]:
-                        tried_alternates[0] = True
-                        for cand in ENTITY_LIST_ALTERNATES:
-                            if cand == active_list_offset[0]:
-                                continue
-                            ents2, ok2 = read_entities(pm, base, local_pawn, offsets, cand)
-                            if len(ents2) > 0:
-                                active_list_offset[0] = cand
-                                offsets["dwEntityList"] = cand
-                                ents = ents2
-                                log("switched dwEntityList to 0x" + format(cand, "X"))
-                                break
+                    ents = read_entities(pm, base, local_pawn, offsets)
                     if tick_count[0] % 120 == 0:
                         bones_count = sum(1 for e in ents if e.get("bones"))
                         log("entities found: " + str(len(ents)) + " bones: " + str(bones_count))
